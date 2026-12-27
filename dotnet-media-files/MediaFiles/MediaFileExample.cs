@@ -1,13 +1,11 @@
 ﻿using Geotab.Checkmate;
 using Geotab.Checkmate.ObjectModel;
 using Geotab.Checkmate.ObjectModel.Files;
-using ImageProcessor;
-using ImageProcessor.Imaging;
+using ImageMagick;
 using MetadataExtractor;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -91,20 +89,19 @@ namespace MediaFiles
         /// <returns>A JSON <see cref="string"/> with information about the file.</returns>
         static string GetMetaData(Stream inputStream, MediaFile mediaFile)
         {
-            // .Net Image can't understand webp
-            if (mediaFile.Name.EndsWith(".webp"))
+            int width = 0;
+            int height = 0;
+
+            if (mediaFile.Name.EndsWith(".webp", StringComparison.OrdinalIgnoreCase))
             {
                 return JObject.FromObject(new { size = inputStream.Length }).ToString();
             }
 
-            int width = 0;
-            int height = 0;
-
             if (mediaFile.MediaType == MediaType.Image)
             {
-                var image = Image.FromStream(inputStream);
-                width = image.Width;
-                height = image.Height;
+                var info = new MagickImageInfo(inputStream);
+                width = (int)info.Width;
+                height = (int)info.Height;
             }
 
             if (mediaFile.MediaType == MediaType.Video)
@@ -146,33 +143,30 @@ namespace MediaFiles
         /// <returns>The resized image <see cref="Stream"/>.</returns>
         static Stream ResizeImage(Stream inputStream, MediaFile mediaFile, int width, int height)
         {
-            if (mediaFile.Name.EndsWith(".mp4"))
+            if (mediaFile.Name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ||
+                mediaFile.Name.EndsWith(".webp", StringComparison.OrdinalIgnoreCase))
             {
                 return inputStream;
             }
 
-            // re: https://imageprocessor.org/imageprocessor/plugins/webp/
-            if (mediaFile.Name.EndsWith(".webp"))
+            using (var image = new MagickImage(inputStream))
             {
-                return inputStream;
-            }
-
-            var optimizedImage = new MemoryStream();
-
-            // Initialize the ImageFactory using the overload to preserve EXIF metadata.
-            using (ImageFactory imageFactory = new ImageFactory(preserveExifData: true))
-            {
-                imageFactory.Load(inputStream);
-
-                // Reduce file size to max width
-                if (imageFactory.Image.Width > width)
+                // Reduce file size to max width while preserving original format, alpha, and EXIF metadata
+                if (image.Width > width)
                 {
-                    imageFactory.Resize(new ResizeLayer(new Size(width, height), ResizeMode.Min));
-                    imageFactory.Save(optimizedImage);
+                    var geometry = new MagickGeometry((uint)width, (uint)height)
+                    {
+                        FillArea = true
+                    };
+                    image.Resize(geometry);
+                    var optimizedImage = new MemoryStream();
+                    image.Write(optimizedImage);
+                    optimizedImage.Position = 0;
                     return optimizedImage;
                 }
             }
 
+            inputStream.Position = 0;
             return inputStream;
         }
     }
