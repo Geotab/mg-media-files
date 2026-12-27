@@ -1,6 +1,7 @@
 using Geotab.Checkmate;
 using Geotab.Checkmate.ObjectModel;
 using Geotab.Checkmate.ObjectModel.Files;
+using ImageMagick;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
@@ -37,7 +38,7 @@ namespace MediaFiles.Test
                 Assert.True(uploadedFile.Exists);
 
                 var mediaFile = api.MediaFile;
-                var size = JObject.Parse(mediaFile.MetaData)["size"];
+                var size = JObject.Parse(mediaFile.MetaData)["size"].Value<long>();
 
                 Assert.Equal(expectedId, mediaFile.Id);
 
@@ -60,6 +61,152 @@ namespace MediaFiles.Test
                 }
             }
 
+        }
+
+        [Fact]
+        public async Task ResizePngPreservesFormatAndTransparencyAsync()
+        {
+            var testFileName = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.png");
+            FileInfo uploadedFile = null;
+            try
+            {
+                using (var img = new MagickImage(MagickColors.Transparent, 800, 600))
+                {
+                    img.Format = MagickFormat.Png;
+                    img.HasAlpha = true;
+                    using (var pixels = img.GetPixels())
+                    {
+                        pixels.SetPixel(400, 300, new byte[] { 255, 0, 0, 255 });
+                    }
+                    img.Write(testFileName);
+                }
+
+                var testFile = new FileInfo(testFileName);
+                var api = new MockApi(new MediaFile { Id = Id.Create(Guid.NewGuid()) });
+                await new MediaFileExample(api).Run(testFile);
+
+                uploadedFile = new FileInfo(Path.Combine(api.TempFileLocation, testFile.Name));
+                Assert.True(uploadedFile.Exists);
+
+                using var output = new MagickImage(uploadedFile.FullName);
+                Assert.Equal(MagickFormat.Png, output.Format);
+                Assert.True(output.HasAlpha);
+                Assert.True(output.Width < 800);
+                using var outPixels = output.GetPixels();
+                var corner = outPixels.GetPixel(0, 0).ToColor();
+                Assert.Equal(0, corner.A);
+            }
+            finally
+            {
+                if (File.Exists(testFileName)) File.Delete(testFileName);
+                if (uploadedFile != null && uploadedFile.Exists) File.Delete(uploadedFile.FullName);
+            }
+        }
+
+        [Fact]
+        public async Task WebpIsPassedThroughUntouchedAsync()
+        {
+            var testFileName = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.webp");
+            FileInfo uploadedFile = null;
+            try
+            {
+                using (var img = new MagickImage(MagickColors.SteelBlue, 800, 600))
+                {
+                    img.Format = MagickFormat.WebP;
+                    img.Write(testFileName);
+                }
+
+                var originalBytes = await File.ReadAllBytesAsync(testFileName);
+                var testFile = new FileInfo(testFileName);
+                var api = new MockApi(new MediaFile { Id = Id.Create(Guid.NewGuid()) });
+                await new MediaFileExample(api).Run(testFile);
+
+                uploadedFile = new FileInfo(Path.Combine(api.TempFileLocation, testFile.Name));
+                Assert.True(uploadedFile.Exists);
+                var uploadedBytes = await File.ReadAllBytesAsync(uploadedFile.FullName);
+                Assert.Equal(originalBytes, uploadedBytes);
+                Assert.Equal(originalBytes.Length, JObject.Parse(api.MediaFile.MetaData)["size"].Value<long>());
+            }
+            finally
+            {
+                if (File.Exists(testFileName)) File.Delete(testFileName);
+                if (uploadedFile != null && uploadedFile.Exists) File.Delete(uploadedFile.FullName);
+            }
+        }
+
+        [Fact]
+        public async Task RotatedJpegWithExifPreservesExifOrientationAndGpsAsync()
+        {
+            var testFileName = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.jpg");
+            FileInfo uploadedFile = null;
+            try
+            {
+                using (var img = new MagickImage(MagickColors.ForestGreen, 1000, 800))
+                {
+                    img.Format = MagickFormat.Jpeg;
+                    img.Orientation = Orientation.RightTop;
+                    var exif = new ExifProfile();
+                    exif.SetValue(ExifTag.Orientation, (ushort)6); // RightTop (90 deg CW)
+                    exif.SetValue(ExifTag.GPSLatitudeRef, "N");
+                    exif.SetValue(ExifTag.GPSLatitude, new[] { new Rational(43, 1), new Rational(28, 1), new Rational(3, 1) });
+                    exif.SetValue(ExifTag.GPSLongitudeRef, "W");
+                    exif.SetValue(ExifTag.GPSLongitude, new[] { new Rational(79, 1), new Rational(41, 1), new Rational(16, 1) });
+                    img.SetProfile(exif);
+                    img.Write(testFileName);
+                }
+
+                var testFile = new FileInfo(testFileName);
+                var api = new MockApi(new MediaFile { Id = Id.Create(Guid.NewGuid()) });
+                await new MediaFileExample(api).Run(testFile);
+
+                uploadedFile = new FileInfo(Path.Combine(api.TempFileLocation, testFile.Name));
+                Assert.True(uploadedFile.Exists);
+
+                using var output = new MagickImage(uploadedFile.FullName);
+                Assert.Equal(MagickFormat.Jpeg, output.Format);
+                Assert.True(output.Width < 1000);
+                var outExif = output.GetExifProfile();
+                Assert.NotNull(outExif);
+                Assert.Equal((ushort)6, outExif.GetValue(ExifTag.Orientation)?.Value);
+                Assert.Equal("N", outExif.GetValue(ExifTag.GPSLatitudeRef)?.Value);
+                Assert.Equal("W", outExif.GetValue(ExifTag.GPSLongitudeRef)?.Value);
+                Assert.Equal("RightTop", output.Orientation.ToString());
+            }
+            finally
+            {
+                if (File.Exists(testFileName)) File.Delete(testFileName);
+                if (uploadedFile != null && uploadedFile.Exists) File.Delete(uploadedFile.FullName);
+            }
+        }
+
+        [Fact]
+        public async Task SmallImageNeedsNoResizeIsPassedThroughUntouchedAsync()
+        {
+            var testFileName = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.jpg");
+            FileInfo uploadedFile = null;
+            try
+            {
+                using (var img = new MagickImage(MagickColors.Coral, 320, 240))
+                {
+                    img.Format = MagickFormat.Jpeg;
+                    img.Write(testFileName);
+                }
+
+                var originalBytes = await File.ReadAllBytesAsync(testFileName);
+                var testFile = new FileInfo(testFileName);
+                var api = new MockApi(new MediaFile { Id = Id.Create(Guid.NewGuid()) });
+                await new MediaFileExample(api).Run(testFile);
+
+                uploadedFile = new FileInfo(Path.Combine(api.TempFileLocation, testFile.Name));
+                Assert.True(uploadedFile.Exists);
+                var uploadedBytes = await File.ReadAllBytesAsync(uploadedFile.FullName);
+                Assert.Equal(originalBytes, uploadedBytes);
+            }
+            finally
+            {
+                if (File.Exists(testFileName)) File.Delete(testFileName);
+                if (uploadedFile != null && uploadedFile.Exists) File.Delete(uploadedFile.FullName);
+            }
         }
 
         class MockApi : IApi
